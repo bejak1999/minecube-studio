@@ -6,7 +6,7 @@
  * traffic lives here. Frames arrive straight from the renderer over a
  * MessagePort; only control traffic goes through the main process.
  */
-import type { HidRequest, HidResponse, HidStats, PanelStatus } from '@shared/types';
+import type { HidRequest, HidResponse, HidStats, PanelDescriptor, PanelStatus } from '@shared/types';
 import { PING_SERIAL } from '@shared/types';
 
 import { discoverPanels, Panel } from '../protocol/panel';
@@ -16,6 +16,60 @@ const panels = new Map<string, Panel>();
 /** Newest frame awaiting a write, one per panel -- older ones are dropped. */
 const pending = new Map<string, Uint8Array>();
 let drainScheduled = false;
+
+/**
+ * The last frame received for each panel, written or not.
+ *
+ * A panel showing static content gets exactly one frame and then nothing, so a
+ * panel that comes back after dropping off the bus would stay black until its
+ * content happened to change. Re-queueing this on recovery repaints it at once.
+ */
+const lastFrame = new Map<string, Uint8Array>();
+
+/**
+ * Panels that were lost from USB enumeration and are being looked for.
+ *
+ * A panel that vanished used to be forgotten entirely: it was dropped from
+ * `panels`, every further frame for it was discarded as "unknown", and nothing
+ * ever enumerated again -- so a panel that was only gone for the second it
+ * takes to re-enumerate stayed black until the app was restarted, while the
+ * log filled with one warning per frame (35,000 lines in an hour, enough to
+ * rotate away every earlier record).
+ */
+const missing = new Set<string>();
+
+/**
+ * Consecutive failed attempts to (re)open each panel, for backoff.
+ *
+ * Opening a panel whose firmware has stopped answering blocks this process for
+ * seconds at a time -- a handshake waits up to 1s per write and 3s per reply --
+ * and this process drives all four panels. Retrying a dead panel every two
+ * seconds therefore froze the healthy ones too, and while the event loop was
+ * stuck the incoming frames piled up unread (the service grew to 1.4 GB in ten
+ * minutes). Backing off exponentially keeps a dead panel's cost negligible.
+ */
+const failStreak = new Map<string, number>();
+const MAX_COOLDOWN_MS = 60000;
+
+/**
+ * Last good port label per serial. The label comes from the product string,
+ * and a panel in trouble returns a garbled one -- which turned every log line
+ * about it into "?", exactly when the lines mattered.
+ */
+const knownPort = new Map<string, string>();
+
+function withKnownPort(desc: PanelDescriptor): PanelDescriptor {
+  if (desc.port !== '?') {
+    knownPort.set(desc.serial, desc.port);
+    return desc;
+  }
+  const port = knownPort.get(desc.serial);
+  return port ? { ...desc, port } : desc;
+}
+
+function labelOf(serial: string): string {
+  return knownPort.get(serial) ?? serial;
+}
 
 function statusOf(panel: Panel): PanelStatus {
   return {
@@ -32,7 +86,8 @@ function statusOf(panel: Panel): PanelStatus {
 /** Enumerate USB and fold the result into the panel map, keeping open handles. */
 function refresh(): PanelStatus[] {
   const seen = new Set<string>();
-  for (const desc of discoverPanels()) {
+  for (const raw of discoverPanels()) {
+    const desc = withKnownPort(raw);
     seen.add(desc.serial);
     if (!panels.has(desc.serial)) {
       // Worth recording: this is the moment a panel that had fallen off the
@@ -49,6 +104,7 @@ function refresh(): PanelStatus[] {
     panel.close(); // unplugged
     panels.delete(serial);
     lastWriteAt.delete(serial);
+    missing.add(serial);
   }
   return [...panels.values()].map(statusOf);
 }
@@ -71,6 +127,8 @@ let suspended = false;
 
 /** Serials already reported as closed, so the warning is not repeated for every dropped frame. */
 const reportedClosed = new Set<string>();
+/** Same, for frames addressed to a panel that is not in the map at all. */
+const reportedUnknown = new Set<string>();
 
 /**
  * Windows suspends a USB device that has seen no traffic, and this hardware
@@ -80,6 +138,12 @@ const KEEPALIVE_MS = 15000;
 
 function runKeepAlive(): void {
   const now = Date.now();
+  // Look for lost panels here as well as in drain(): a panel that was showing
+  // static content receives no further frames, so drain() alone would never
+  // try again.
+  for (const serial of [...missing]) {
+    if (!panels.has(serial)) ensureOpenThrottled(serial);
+  }
   for (const [serial, panel] of panels) {
     if (!panel.isOpen) {
       // Second safety net alongside drain(): a panel showing static content
@@ -112,22 +176,30 @@ function runKeepAlive(): void {
  * descriptor.
  */
 function reconnect(serial: string): Panel | null {
-  const port = panels.get(serial)?.port ?? serial;
+  const port = panels.get(serial)?.port ?? labelOf(serial);
   panels.get(serial)?.close();
   panels.delete(serial);
 
-  const desc = discoverPanels().find((d) => d.serial === serial);
-  if (!desc) return null; // genuinely gone (unplugged); discover() picks it up if it returns
+  const raw = discoverPanels().find((d) => d.serial === serial);
+  if (!raw) {
+    // Not on the bus right now. Keep looking for it rather than forgetting it.
+    if (!missing.has(serial)) console.error(`${port}: not present on USB -- will keep looking for it`);
+    missing.add(serial);
+    noteFailure(serial);
+    return null;
+  }
 
-  const panel = new Panel(desc);
+  const panel = new Panel(withKnownPort(raw));
   panels.set(serial, panel);
   try {
     panel.connect();
     console.log(`${port}: reconnected`);
+    noteRecovered(serial);
     return panel;
   } catch (err) {
     panel.lastError = err instanceof Error ? err.message : String(err);
     panel.close();
+    noteFailure(serial);
     return null;
   }
 }
@@ -136,9 +208,39 @@ function reconnect(serial: string): Panel | null {
 const RECONNECT_COOLDOWN_MS = 2000;
 const lastReconnectAt = new Map<string, number>();
 
+/** 2s, 4s, 8s ... capped at a minute, for a panel that keeps failing. */
+function cooldownFor(serial: string): number {
+  const streak = failStreak.get(serial) ?? 0;
+  return Math.min(RECONNECT_COOLDOWN_MS * 2 ** Math.min(streak, 10), MAX_COOLDOWN_MS);
+}
+
+function noteFailure(serial: string): void {
+  const streak = (failStreak.get(serial) ?? 0) + 1;
+  failStreak.set(serial, streak);
+  // Say so once, when it starts costing real time -- not on every attempt.
+  if (cooldownFor(serial) === MAX_COOLDOWN_MS && streak === 5) {
+    console.error(`${labelOf(serial)}: still failing after ${streak} attempts -- now retrying once a minute`);
+  }
+}
+
+/** A panel is back: clear its backoff and repaint it with whatever it should be showing. */
+function noteRecovered(serial: string): void {
+  const streak = failStreak.get(serial) ?? 0;
+  failStreak.delete(serial);
+  if (missing.delete(serial) || streak >= 5) {
+    console.log(`${labelOf(serial)}: back after ${streak} failed attempt(s)`);
+  }
+  reportedUnknown.delete(serial);
+  const frame = lastFrame.get(serial);
+  if (frame && !pending.has(serial)) {
+    pending.set(serial, frame);
+    scheduleDrain();
+  }
+}
+
 function reconnectThrottled(serial: string): Panel | null {
   const now = Date.now();
-  if (now - (lastReconnectAt.get(serial) ?? 0) < RECONNECT_COOLDOWN_MS) return null;
+  if (now - (lastReconnectAt.get(serial) ?? 0) < cooldownFor(serial)) return null;
   lastReconnectAt.set(serial, now);
   return reconnect(serial);
 }
@@ -150,11 +252,13 @@ function openPanel(serial: string, panel: Panel): boolean {
     reportedClosed.delete(serial);
     lastWriteAt.set(serial, Date.now());
     console.log(`${panel.port}: connected`);
+    noteRecovered(serial);
     return true;
   } catch (err) {
     panel.lastError = err instanceof Error ? err.message : String(err);
     panel.close();
     console.error(`${panel.port}: connect failed: ${panel.lastError}`);
+    noteFailure(serial);
     return false;
   }
 }
@@ -173,7 +277,7 @@ function openPanel(serial: string, panel: Panel): boolean {
 function ensureOpenThrottled(serial: string): Panel | null {
   if (suspended) return null;
   const now = Date.now();
-  if (now - (lastReconnectAt.get(serial) ?? 0) < RECONNECT_COOLDOWN_MS) return null;
+  if (now - (lastReconnectAt.get(serial) ?? 0) < cooldownFor(serial)) return null;
   lastReconnectAt.set(serial, now);
 
   const existing = panels.get(serial);
@@ -195,7 +299,14 @@ function drain(): void {
     pending.delete(serial);
     const panel = panels.get(serial);
     if (!panel) {
-      console.warn(`frame for unknown panel ${serial}`);
+      // A panel we lost (or never had). Once per spell, then go looking for
+      // it -- throttled and backed off like every other reopen.
+      if (!reportedUnknown.has(serial)) {
+        reportedUnknown.add(serial);
+        console.warn(`frames for ${labelOf(serial)}, which is not connected -- looking for it on USB`);
+      }
+      missing.add(serial);
+      ensureOpenThrottled(serial);
       continue;
     }
     if (!panel.isOpen) {
@@ -306,6 +417,7 @@ function handle(req: HidRequest): HidResponse {
       // Bypass the write-failure cooldown -- this was asked for explicitly.
       for (const serial of [...panels.keys()]) {
         lastReconnectAt.delete(serial);
+        failStreak.delete(serial);
         reconnect(serial);
       }
       // Catch panels that were unplugged (or renamed) while the machine slept.
@@ -375,6 +487,10 @@ function attachFramePort(port: Electron.MessagePortMain): void {
       console.log('frame channel confirmed');
       return;
     }
+    // Tell the sender this frame has been taken off the port. It stops sending
+    // while too many are unacknowledged, so frames can no longer pile up in
+    // this process whenever a blocking USB call keeps the event loop busy.
+    port.postMessage({ ack: 1 });
 
     const bytes = toBytes(data.jpeg);
     if (!bytes) {
@@ -387,6 +503,7 @@ function attachFramePort(port: Electron.MessagePortMain): void {
       return;
     }
     pending.set(data.serial, bytes);
+    lastFrame.set(data.serial, bytes);
     scheduleDrain();
   });
   port.start();

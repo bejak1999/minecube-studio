@@ -22,11 +22,48 @@ type RendererPort = Electron.IpcRendererEvent['ports'][number];
 
 /** Resolves once the main process has handed over the port to the HID service. */
 let framePort: RendererPort | null = null;
+
+/**
+ * Flow control for the frame port.
+ *
+ * The HID service makes blocking USB calls, and while one of them hangs -- a
+ * panel whose firmware stopped answering can hold it for seconds -- it reads
+ * nothing off the port. Frames kept arriving at ~80/s regardless and queued up
+ * inside it; the service once grew to 1.4 GB that way. Now the service acks
+ * every frame it takes, and past a small number in flight the newest frame per
+ * panel is held here instead (older ones are worthless) and sent once the
+ * service catches up. Holding rather than dropping matters for static content,
+ * whose single frame would otherwise be lost for good.
+ */
+const MAX_IN_FLIGHT = 8;
+let inFlight = 0;
+const held = new Map<string, Uint8Array>();
+
+function flushHeld(): void {
+  if (!framePort) return;
+  for (const [serial, bytes] of held) {
+    if (inFlight >= MAX_IN_FLIGHT) return;
+    held.delete(serial);
+    framePort.postMessage({ serial, jpeg: bytes });
+    inFlight++;
+  }
+}
+
 ipcRenderer.on('frames:port', (event) => {
   framePort = event.ports[0];
+  // A fresh port means a fresh service; nothing is in flight on it yet.
+  inFlight = 0;
+  framePort.onmessage = (msg: MessageEvent) => {
+    const data = msg.data as { ack?: unknown } | null;
+    if (data && typeof data.ack === 'number') {
+      inFlight = Math.max(0, inFlight - data.ack);
+      flushHeld();
+    }
+  };
   framePort.start();
   // Prove the channel end to end before any real frame depends on it.
   framePort.postMessage({ serial: PING_SERIAL, jpeg: new ArrayBuffer(1) });
+  flushHeld();
 });
 
 function panelsOf(res: HidResponse): PanelStatus[] {
@@ -108,7 +145,10 @@ const api = {
   sendFrame: (serial: string, jpeg: ArrayBufferLike | Uint8Array): void => {
     if (!framePort) throw new Error('Frame-Port noch nicht verbunden');
     const bytes = jpeg instanceof Uint8Array ? jpeg : new Uint8Array(jpeg as ArrayBuffer);
-    framePort.postMessage({ serial, jpeg: bytes });
+    // Always through the queue: it keeps only the newest frame per panel and
+    // sends it straight away while the service is keeping up.
+    held.set(serial, bytes);
+    flushHeld();
   },
 };
 

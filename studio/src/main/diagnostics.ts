@@ -31,7 +31,35 @@ function rotateIfLarge(path: string): void {
   }
 }
 
+/**
+ * Lines allowed per minute before the rest are counted instead of written.
+ *
+ * One unthrottled warning once wrote 35,000 lines in an hour, which rotated
+ * away weeks of records -- including everything about the faults it was
+ * meant to help explain. Whatever floods next, the log keeps its history.
+ */
+const LINES_PER_MINUTE = 300;
+let windowStart = 0;
+let windowLines = 0;
+let suppressed = 0;
+
 export function logDiag(message: string): void {
+  const now = Date.now();
+  if (now - windowStart >= 60000) {
+    const dropped = suppressed;
+    windowStart = now;
+    windowLines = 0;
+    suppressed = 0;
+    if (dropped > 0) writeLine(`[diag] ${dropped} lines suppressed in the previous minute (log flood)`);
+  }
+  if (++windowLines > LINES_PER_MINUTE) {
+    suppressed++;
+    return;
+  }
+  writeLine(message);
+}
+
+function writeLine(message: string): void {
   const path = diagnosticsPath();
   const line = `${new Date().toISOString()} ${message}\n`;
   try {
